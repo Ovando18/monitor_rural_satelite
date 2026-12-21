@@ -8,6 +8,33 @@ exportação em `.md`, `.csv`, `.json`, `.xlsx` e laudo PDF.
 > Triagem **indiciária**: os resultados estão sujeitos a confirmação por vistoria
 > presencial e análise do órgão competente.
 
+## Varredura real (modo padrão)
+
+1. **Detecção (Sentinel-2 L2A, 10 m, revisita ~5 dias).** A área escolhida (município
+   ou coordenada, raio de 1–10 km) é varrida em 4 cenas da janela. Nuvem e sombra são
+   mascaradas pela banda SCL, com buffer de 30 m. Indícios:
+   - **cobertura nova**: telhado claro na última cena que persiste na cena anterior e
+     não existia na 1ª (edificação existente que só clareou não conta; ampliação conta
+     a partir de ~1.000 m²);
+   - **terraplenagem / supressão de vegetação**: regras NDVI/NDBI do filtro colheita × obra.
+   Área urbana consolidada (textura de cidade) + 500 m é excluída.
+2. **Confirmação visual (alta resolução, 0,3–0,5 m de captura).** Para cada alvo, o app
+   busca todas as capturas históricas do Esri World Imagery Wayback no ponto, com data
+   de captura, sensor e resolução. Escolhe "antes" e "depois" da janela e mostra o par
+   no zoom máximo disponível (~1,1 m/pixel servido). Coberturas novas (vermelho) e
+   solo exposto novo (laranja) aparecem com área em m² e coordenadas.
+   A análise usa sempre uma janela fixa de 500 m × 500 m. O zoom só recorta a exibição.
+
+Validação no exemplo de Maracaju (-21.66508, -55.15869):
+- janela abr–ago/2024: galpão sul detectado como P1;
+- janela jan–mai/2025: galpões da Unidade de Transbordo detectados como P1.
+Em alta resolução (2024-10 → 2025-09) aparecem os 2 galpões novos (~0,9 e ~1,1 mil m²).
+
+**Limites:** as capturas submétricas gratuitas são esparsas (cerca de 1 por ano por local).
+A mais recente pode ser anterior ao fim da janela do Sentinel-2; nesse caso o app avisa.
+Lonas brancas de silo-bolsa e telhados molhados podem gerar falso "cobertura nova".
+Confirme sempre na imagem de alta resolução.
+
 ## Fontes de imagem
 
 | Modo | Origem |
@@ -69,6 +96,9 @@ que pode ser guardada em **Settings → Secrets** do app e lida via `st.secrets`
 app.py                 Painel Streamlit
 src/stac_cbers.py      STAC Sentinel-2/CBERS-4A, recortes, bandas, mapa diferencial
 src/ndvi.py            Filtro NDVI colheita × obra
+src/scan.py            Varredura Sentinel-2 de área (detecção de cobertura nova/terraplenagem)
+src/highres.py         Imagens submétricas históricas (Wayback): versões, mosaico, antes × depois
+src/geo.py             Endereço rural por geocodificação reversa (Nominatim)
 src/pdf_report.py      Laudo PDF (reportlab)
 .streamlit/config.toml Tema com a paleta institucional MS
 ```

@@ -16,6 +16,22 @@ import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
 
+from PIL import Image
+from scipy import ndimage
+
+from src.geo import reverse_geocode
+from src.highres import (
+    ANALYSIS_HALF_M,
+    ATTRIBUTION,
+    annotate,
+    crop_detection,
+    detect_changes,
+    fmt_version,
+    label_image,
+    mosaic,
+    pick_before_after,
+    versions_at,
+)
 from src.ndvi import NDVIParams, class_map, classify_change, colorize_ndvi, dominant_class
 from src.pdf_report import build_pdf_report
 from src.stac_cbers import (
@@ -188,6 +204,7 @@ def rank_sites(months: int, end_iso: str, ndvi_cfg: tuple | None) -> pd.DataFram
         df[f"data_cena_{i + 1}"] = d.isoformat()
     df["google_maps"] = df.apply(lambda r: f"https://www.google.com/maps?q={r.lat:.6f},{r.lon:.6f}", axis=1)
     df["fonte"] = "Simulado/Cache"
+    df["cobertura_ha"] = np.nan
     return df.sort_values("score", ascending=False).reset_index(drop=True)
 
 
@@ -223,7 +240,7 @@ def stac_bundle(lat: float, lon: float, start_iso: str, end_iso: str, targets: t
 # --------------------------------------------------------------------------- #
 EXPORT_COLS = ["id", "prioridade", "score", "municipio", "propriedade", "endereco", "lat", "lon",
                "tipo_indicio", "classe_ndvi", "delta_pct", "obra_pct", "colheita_pct", "rebrota_pct",
-               "area_alterada_ha", "app_proxima",
+               "area_alterada_ha", "cobertura_ha", "app_proxima",
                "data_cena_1", "data_cena_2", "data_cena_3", "data_cena_4", "google_maps", "fonte"]
 
 
@@ -294,20 +311,96 @@ def export_xlsx(df: pd.DataFrame, months: int, emitido: datetime) -> bytes:
     return buf.getvalue()
 
 
+
+# --------------------------------------------------------------------------- #
+# Varredura real e alta resolução (cache)
+# --------------------------------------------------------------------------- #
+@st.cache_data(show_spinner="Varrendo a área com Sentinel-2 (4 cenas, nuvens mascaradas)…",
+               ttl=6 * 3600, max_entries=12)
+def run_scan(lat: float, lon: float, raio_km: float, end_iso: str, months: int,
+             ndvi_cfg: tuple | None) -> dict:
+    from src.scan import scan_area
+    params = NDVIParams(*ndvi_cfg) if ndvi_cfg else NDVIParams()
+    return scan_area(lat, lon, raio_km, four_month_dates(date.fromisoformat(end_iso), months), params)
+
+
+@st.cache_data(show_spinner="Buscando versões de alta resolução e datas de captura…", ttl=24 * 3600)
+def hr_versions(lat: float, lon: float) -> list[dict]:
+    return versions_at(round(lat, 5), round(lon, 5))
+
+
+@st.cache_data(show_spinner=False, ttl=24 * 3600, max_entries=64)
+def hr_mosaic(num: int, lat: float, lon: float, half_m: float, z: int | None = None):
+    img, mpp, zz = mosaic(num, lat, lon, half_m, z)
+    return np.asarray(img), mpp, zz
+
+
+@st.cache_data(show_spinner=False, ttl=7 * 24 * 3600)
+def endereco_de(lat: float, lon: float) -> dict:
+    return reverse_geocode(lat, lon)
+
+
+def scan_targets_df(res: dict, mun_nome: str) -> pd.DataFrame:
+    rows = []
+    rgb0, rgb3 = res["rgb"][0], res["rgb"][-1]
+    for i, t in enumerate(res["targets"], 1):
+        from src.scan import crop_px
+        a = crop_px(rgb0, res["bbox"], t["lat"], t["lon"], 150)
+        b = crop_px(rgb3, res["bbox"], t["lat"], t["lon"], 150)
+        delta = difference_map(a, b)[1] if a.size and a.shape == b.shape else np.nan
+        rows.append({
+            "id": f"R-{i:03d}", "municipio": mun_nome, "propriedade": "—",
+            "endereco": f"Zona Rural, {mun_nome} - MS (coordenada {t['lat']:.6f}, {t['lon']:.6f})",
+            "lat": t["lat"], "lon": t["lon"], "tipo_indicio": t["tipo_indicio"],
+            "classe_ndvi": t["tipo_indicio"], "delta_pct": delta, "obra_pct": np.nan,
+            "colheita_pct": np.nan, "rebrota_pct": np.nan, "area_alterada_ha": t["area_ha"],
+            "cobertura_ha": t["cobertura_ha"], "app_proxima": False, "score": t["score"],
+            "prioridade": t["prioridade"], "fonte": "Sentinel-2 L2A (varredura)",
+            "google_maps": f"https://www.google.com/maps?q={t['lat']:.6f},{t['lon']:.6f}",
+            **{f"data_cena_{k + 1}": d for k, d in enumerate(res["dates"])},
+        })
+    return pd.DataFrame(rows)
+
+
+def _up(arr: np.ndarray, size: int = 320) -> np.ndarray:
+    return np.asarray(Image.fromarray(arr).resize((size, size), Image.LANCZOS))
+
+
 # --------------------------------------------------------------------------- #
 # Sidebar
 # --------------------------------------------------------------------------- #
 with st.sidebar:
     st.markdown("## 🛰️ Fiscaliza Rural MS")
     st.caption("Triagem de indícios de obras em área rural")
+    modo = st.radio("Modo", ["Varredura real", "Demonstração (simulado)"],
+                    help="Varredura real: detecta obras com Sentinel-2 numa área de MS e confirma com "
+                         "imagens submétricas históricas. Demonstração: 48 alvos sintéticos.")
+    REAL = modo == "Varredura real"
     months = st.slider("Janela temporal (meses)", 2, 12, 4,
                        help="As 4 cenas são distribuídas igualmente nesta janela.")
     end_date = st.date_input("Data final da janela", value=date.today(), max_value=date.today())
-    muns = st.multiselect("Municípios (área rural de MS)", list(MUNICIPIOS_MS),
-                          default=list(MUNICIPIOS_MS))
+    if REAL:
+        opcoes = list(MUNICIPIOS_MS) + ["Coordenada manual"]
+        mun_sel = st.selectbox("Centro da varredura", opcoes, index=opcoes.index("Maracaju"))
+        if mun_sel == "Coordenada manual":
+            c_lat = st.number_input("Latitude", value=-21.665080, format="%.6f", step=0.001)
+            c_lon = st.number_input("Longitude", value=-55.158690, format="%.6f", step=0.001)
+        else:
+            c_lat, c_lon = MUNICIPIOS_MS[mun_sel][:2]
+        raio = st.slider("Raio da varredura (km)", 1, 10, 7,
+                         help="Quadrado de lado 2×raio. 7 km ≈ 200 km² (~20 s na 1ª execução).")
+        st.caption("Área urbana consolidada é excluída automaticamente.")
+        run = st.button("▶️ Executar varredura", type="primary", use_container_width=True)
+        muns, mode = list(MUNICIPIOS_MS), "Simulado/Cache"
+    else:
+        muns = st.multiselect("Municípios (área rural de MS)", list(MUNICIPIOS_MS),
+                              default=list(MUNICIPIOS_MS))
+        mode = st.radio("Fonte de imagens", ["Simulado/Cache", "STAC Sentinel-2 + CBERS-4A INPE"],
+                        help="No modo STAC, o alvo selecionado é consultado em tempo real "
+                             "(Planetary Computer + INPE/BDC), com fallback para o cache.")
     score_min = st.slider("Score mínimo", 0, 100, 0, step=5)
     prios = st.multiselect("Prioridades", list(PRIO_COLOR), default=list(PRIO_COLOR))
-    with st.expander("🌱 Filtro NDVI (colheita × obra)", expanded=True):
+    with st.expander("🌱 Filtro NDVI (colheita × obra)", expanded=False):
         ndvi_on = st.toggle("Separar colheita de obra", value=True,
                             help="Desconta do score a perda de vegetação típica de colheita/manejo "
                                  "agrícola e de plantio/rebrota. Score passa a usar só a classe OBRA.")
@@ -326,27 +419,47 @@ with st.sidebar:
                                 "procura terraplenagens extensas.")
     ndvi_cfg = (pico, piso, teto, dperda, True, janela, float(max_ha), PIXEL_M) if ndvi_on else None
     ndvi_params = NDVIParams(*ndvi_cfg) if ndvi_cfg else None
-    mode = st.radio("Fonte de imagens", ["Simulado/Cache", "STAC Sentinel-2 + CBERS-4A INPE"],
-                    help="No modo STAC, o alvo selecionado é consultado em tempo real "
-                         "(Planetary Computer + INPE/BDC), com fallback para o cache.")
     st.markdown("---")
-    st.caption("Sentinel-2 L2A: Microsoft Planetary Computer (nuvens < 35%).  \n"
-               "CBERS-4A WPM 2 m: INPE/BDC (consulta graciosa).")
+    st.caption("Sentinel-2 L2A (10 m, a cada ~5 dias): Microsoft Planetary Computer.  \n"
+               "Alta resolução (0,3–0,5 m de captura): Esri World Imagery Wayback.  \n"
+               "CBERS-4A WPM 2 m: INPE/BDC.")
 
 # --------------------------------------------------------------------------- #
 # Dados
 # --------------------------------------------------------------------------- #
 st.markdown(
     """<div class="ms-header"><h1>Fiscaliza Rural MS</h1>
-    <p>Triagem de indícios de obras em área rural de Mato Grosso do Sul • comparação de 4 cenas
-    + mapa diferencial • Sentinel-2 L2A / CBERS-4A WPM</p></div>""",
+    <p>Triagem de indícios de obras em área rural de Mato Grosso do Sul • varredura Sentinel-2 +
+    confirmação em imagens submétricas • comparação de 4 cenas + mapa diferencial</p></div>""",
     unsafe_allow_html=True,
 )
-
-ranked = rank_sites(months, end_date.isoformat(), ndvi_cfg)
-df = ranked[ranked.municipio.isin(muns) & (ranked.score >= score_min) & ranked.prioridade.isin(prios)]
-df = df.reset_index(drop=True)
 target_dates = four_month_dates(end_date, months)
+scan_res = None
+
+if REAL:
+    args = (round(float(c_lat), 5), round(float(c_lon), 5), float(raio), end_date.isoformat(), months, ndvi_cfg)
+    if run or "scan_args" not in st.session_state:
+        st.session_state.scan_args = args
+    if st.session_state.scan_args != args:
+        st.info("Parâmetros alterados: clique em **▶️ Executar varredura** para atualizar os alvos.")
+    scan_res = run_scan(*st.session_state.scan_args)
+    s_lat, s_lon, s_raio, s_end, s_months, _ = st.session_state.scan_args
+    target_dates = four_month_dates(date.fromisoformat(s_end), s_months)
+    if not scan_res.get("ok"):
+        st.error(f"Varredura sem resultado: {scan_res.get('note')}. Tente outra data final ou janela maior.")
+        st.stop()
+    ranked = scan_targets_df(scan_res, mun_sel if mun_sel != "Coordenada manual" else "MS")
+    st.caption(f"🛰️ Varredura de {(2 * s_raio) ** 2:.0f} km² centrada em {s_lat:.5f}, {s_lon:.5f} • "
+               f"cenas {', '.join(datetime.fromisoformat(d).strftime('%d/%m/%Y') for d in scan_res['dates'])} • "
+               f"{scan_res['note']} • {scan_res['valid_pct']}% da área sem nuvem nas 4 cenas.")
+    if ranked.empty:
+        st.warning("Nenhum indício de obra detectado nesta área e janela.")
+        st.stop()
+    df = ranked[(ranked.score >= score_min) & ranked.prioridade.isin(prios)].reset_index(drop=True)
+else:
+    ranked = rank_sites(months, end_date.isoformat(), ndvi_cfg)
+    df = ranked[ranked.municipio.isin(muns) & (ranked.score >= score_min) & ranked.prioridade.isin(prios)]
+    df = df.reset_index(drop=True)
 
 if df.empty:
     st.warning("Nenhum alvo atende aos filtros selecionados.")
@@ -358,23 +471,31 @@ k[0].metric("Alvos filtrados", len(df))
 k[1].metric("P1 Alta", int((df.prioridade == "P1 Alta").sum()))
 k[2].metric("P2 Média", int((df.prioridade == "P2 Média").sum()))
 k[3].metric("P3 Baixa", int((df.prioridade == "P3 Baixa").sum()))
-k[4].metric("Alteração RGB média", f"{df.delta_pct.mean():.2f}%")
-k[5].metric("Colheita descartada", int(df.classe_ndvi.str.startswith("Colheita").sum()) if ndvi_on else "—",
-            help="Alvos cuja alteração visual foi explicada por colheita/manejo agrícola (NDVI).")
+if REAL:
+    k[4].metric("Cobertura nova (ha)", f"{df.cobertura_ha.sum():.2f}",
+                help="Soma das áreas de telhado novo detectadas pelo Sentinel-2 (10 m).")
+    k[5].metric("Área com indício (ha)", f"{df.area_alterada_ha.sum():.1f}")
+else:
+    k[4].metric("Alteração RGB média", f"{df.delta_pct.mean():.2f}%")
+    k[5].metric("Colheita descartada", int(df.classe_ndvi.str.startswith("Colheita").sum()) if ndvi_on else "—",
+                help="Alvos cuja alteração visual foi explicada por colheita/manejo agrícola (NDVI).")
 
 # Ranking + mapa
 c1, c2 = st.columns([1.15, 1])
 with c1:
     st.subheader("Ranking de prioridades")
+    cols_rank = (["id", "prioridade", "score", "tipo_indicio", "cobertura_ha", "area_alterada_ha",
+                  "delta_pct", "lat", "lon", "google_maps"] if REAL else
+                 ["id", "prioridade", "score", "municipio", "classe_ndvi", "delta_pct", "obra_pct",
+                  "colheita_pct", "area_alterada_ha", "propriedade", "tipo_indicio", "lat", "lon", "google_maps"])
     st.dataframe(
-        df[["id", "prioridade", "score", "municipio", "classe_ndvi", "delta_pct", "obra_pct",
-            "colheita_pct", "area_alterada_ha", "propriedade", "tipo_indicio", "lat", "lon", "google_maps"]],
-        hide_index=True, use_container_width=True, height=430,
+        df[cols_rank], hide_index=True, use_container_width=True, height=430,
         column_config={
             "score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f"),
             "delta_pct": st.column_config.NumberColumn("Alteração RGB (%)", format="%.2f"),
             "obra_pct": st.column_config.NumberColumn("Obra NDVI (%)", format="%.2f"),
             "colheita_pct": st.column_config.NumberColumn("Colheita (%)", format="%.2f"),
+            "cobertura_ha": st.column_config.NumberColumn("Cobertura nova (ha)", format="%.2f"),
             "classe_ndvi": "Classe NDVI",
             "area_alterada_ha": st.column_config.NumberColumn("Área (ha)", format="%.2f"),
             "google_maps": st.column_config.LinkColumn("Mapa", display_text="Abrir"),
@@ -384,19 +505,26 @@ with c1:
     )
 with c2:
     st.subheader("Mapa dos alvos")
-    fmap = folium.Map(location=[-20.6, -54.6], zoom_start=6, tiles=None, control_scale=True)
-    folium.TileLayer("OpenStreetMap", name="OpenStreetMap").add_to(fmap)
+    if REAL:
+        fmap = folium.Map(location=[s_lat, s_lon], zoom_start=12, tiles=None, control_scale=True)
+    else:
+        fmap = folium.Map(location=[-20.6, -54.6], zoom_start=6, tiles=None, control_scale=True)
     folium.TileLayer(
         tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
         attr="Esri World Imagery", name="Satélite (Esri)").add_to(fmap)
+    folium.TileLayer("OpenStreetMap", name="OpenStreetMap").add_to(fmap)
+    if REAL:
+        minx, miny, maxx, maxy = scan_res["bbox"]
+        folium.Rectangle([[miny, minx], [maxy, maxx]], color=MS_GOLD, weight=2, fill=False,
+                         tooltip="Área varrida").add_to(fmap)
     for r in df.itertuples():
         folium.CircleMarker(
             [r.lat, r.lon], radius=6 + r.score / 14, color=PRIO_COLOR[r.prioridade],
             fill=True, fill_opacity=0.85, weight=2,
             tooltip=f"{r.id} • {r.prioridade} • {r.score:.1f}",
             popup=folium.Popup(
-                f"<b>{r.id}</b> — {r.prioridade}<br>{r.endereco}<br>"
-                f"{r.classe_ndvi}<br>Alteração RGB: {r.delta_pct:.2f}% • Score {r.score:.1f}<br>"
+                f"<b>{r.id}</b> — {r.prioridade}<br>{r.tipo_indicio}<br>"
+                f"Área {r.area_alterada_ha:.2f} ha • Score {r.score:.1f}<br>"
                 f"<a href='{r.google_maps}' target='_blank'>Google Maps</a>", max_width=300),
         ).add_to(fmap)
     folium.LayerControl().add_to(fmap)
@@ -407,72 +535,107 @@ with c2:
 # --------------------------------------------------------------------------- #
 st.markdown("---")
 st.subheader("Comparativo de 4 cenas do mesmo local")
-labels = [f"{r.id} • {r.prioridade} • {r.municipio} — {r.propriedade}" for r in df.itertuples()]
+labels = [f"{r.id} • {r.prioridade} • {r.tipo_indicio} • {r.lat:.5f}, {r.lon:.5f}" if REAL else
+          f"{r.id} • {r.prioridade} • {r.municipio} — {r.propriedade}" for r in df.itertuples()]
 idx = st.selectbox("Local rural", range(len(df)), format_func=lambda i: labels[i])
 site = df.iloc[idx].to_dict()
 
-chips = simulated_chips(site["seed"], site["intensity"])
-ndvi_stack = simulated_ndvi(site["seed"], site["intensity"])
-ndbi_pair = None
-dates = [d.isoformat() for d in target_dates]
-fonte = "Simulado/Cache"
 s2_items, cb_items, s2_note, cb_note = [], [], "", ""
-
-if mode.startswith("STAC"):
-    start_iso = (target_dates[0] - timedelta(days=12)).isoformat()
-    end_iso = end_date.isoformat()
-    (s2_items, s2_note, cb_items, cb_note, real_chips, real_dates,
-     real_ndvi, real_ndbi) = stac_bundle(site["lat"], site["lon"], start_iso, end_iso, tuple(dates))
-    if real_chips:
-        chips, dates, fonte = real_chips, real_dates, "Sentinel-2 L2A (Planetary Computer)"
-        ndvi_stack, ndbi_pair = real_ndvi, real_ndbi
-        if ndvi_on and real_ndvi is None:
-            st.warning("Bandas B04/B08 indisponíveis para alguma cena: filtro NDVI não aplicado neste local.")
-        site.update(score_site(chips, site["app_proxima"],
-                               real_ndvi if ndvi_on else None, ndvi_params, real_ndbi))
-    else:
-        st.info("Não foi possível compor 4 cenas Sentinel-2 válidas para o local; "
-                "exibindo recortes do cache simulado.")
+ndbi_pair = None
+det_overlay = None
+if REAL:
+    from src.scan import crop_px
+    HALF = 400.0
+    bbox = scan_res["bbox"]
+    raw = [crop_px(scan_res["rgb"][i], bbox, site["lat"], site["lon"], HALF) for i in range(4)]
+    chips = [_up(c) for c in raw]
+    dates = list(scan_res["dates"])
+    fonte = "Sentinel-2 L2A (varredura, 10 m)"
+    ndvi_stack = [crop_px(v, bbox, site["lat"], site["lon"], HALF) for v in scan_res["ndvi"]]
+    ndbi_pair = (crop_px(scan_res["ndbi_first"], bbox, site["lat"], site["lon"], HALF),
+                 crop_px(scan_res["ndbi_last"], bbox, site["lat"], site["lon"], HALF))
+    ndvi_bg = raw[-1]
+    ov = raw[-1].astype(np.float32).copy()
+    soil = crop_px(scan_res["soil_new"], bbox, site["lat"], site["lon"], HALF)
+    roof = crop_px(scan_res["roof_new"], bbox, site["lat"], site["lon"], HALF)
+    ov[soil] = ov[soil] * 0.3 + np.array([255, 140, 0]) * 0.7
+    ov[roof] = ov[roof] * 0.2 + np.array([230, 0, 0]) * 0.8
+    det_overlay = _up(ov.astype(np.uint8))
+    with st.spinner("Buscando endereço…"):
+        end_info = endereco_de(site["lat"], site["lon"])
+    if end_info.get("endereco"):
+        site["endereco"] = end_info["endereco"]
+        site["municipio"] = end_info.get("municipio") or site["municipio"]
+    cb_items, cb_note = search_cbers4a_inpe(site["lat"], site["lon"], target_dates[0].isoformat(),
+                                            end_date.isoformat())
+else:
+    chips = simulated_chips(site["seed"], site["intensity"])
+    ndvi_stack = simulated_ndvi(site["seed"], site["intensity"])
+    ndvi_bg = chips[-1]
+    dates = [d.isoformat() for d in target_dates]
+    fonte = "Simulado/Cache"
+    if mode.startswith("STAC"):
+        start_iso = (target_dates[0] - timedelta(days=12)).isoformat()
+        end_iso = end_date.isoformat()
+        (s2_items, s2_note, cb_items, cb_note, real_chips, real_dates,
+         real_ndvi, real_ndbi) = stac_bundle(site["lat"], site["lon"], start_iso, end_iso, tuple(dates))
+        if real_chips:
+            chips, dates, fonte = real_chips, real_dates, "Sentinel-2 L2A (Planetary Computer)"
+            ndvi_stack, ndbi_pair, ndvi_bg = real_ndvi, real_ndbi, real_chips[-1]
+            if ndvi_on and real_ndvi is None:
+                st.warning("Bandas B04/B08 indisponíveis para alguma cena: filtro NDVI não aplicado neste local.")
+            site.update(score_site(chips, site["app_proxima"],
+                                   real_ndvi if ndvi_on else None, ndvi_params, real_ndbi))
+        else:
+            st.info("Não foi possível compor 4 cenas Sentinel-2 válidas para o local; "
+                    "exibindo recortes do cache simulado.")
 
 site["fonte"] = fonte
 site["datas"] = dates
 diff_img, delta_pct = difference_map(chips[0], chips[-1])
 site["delta_pct"] = delta_pct
 
-cols = st.columns(5)
+if REAL:
+    st.caption("Recorte de 800 m × 800 m centrado no alvo (Sentinel-2, 10 m/pixel, ampliado).")
+cols = st.columns(6 if det_overlay is not None else 5)
 for i in range(4):
     cols[i].image(chips[i], caption=f"Cena {i + 1} — {datetime.fromisoformat(dates[i]).strftime('%d/%m/%Y')}",
                   use_container_width=True)
 cols[4].image(diff_img, caption=f"Mapa diferencial — {delta_pct:.2f}% alterado", use_container_width=True)
+if det_overlay is not None:
+    cols[5].image(det_overlay, caption="Detecção: vermelho = cobertura nova, laranja = terraplenagem",
+                  use_container_width=True)
 
 ndvi_class_img, ndvi_stats = None, None
 if ndvi_on and ndvi_stack is not None:
     cls = classify_change(ndvi_stack, ndvi_params, *(ndbi_pair or (None, None)))
-    ndvi_class_img = class_map(cls, chips[-1])
+    ndvi_class_img = class_map(cls, ndvi_bg)
     ndvi_stats = {k: cls[f"{k}_pct"] for k in ("obra", "colheita", "rebrota", "indefinido")}
     ndvi_stats["classe"] = dominant_class(cls)
     ndvi_stats["ndvi_medio"] = [round(float(np.nanmean(v)), 3) for v in ndvi_stack]
-    st.markdown("##### Série NDVI e classificação da mudança")
-    ncols = st.columns(5)
-    for i in range(4):
-        ncols[i].image(colorize_ndvi(ndvi_stack[i]),
-                       caption=f"NDVI cena {i + 1} — média {ndvi_stats['ndvi_medio'][i]:.2f}",
-                       use_container_width=True)
-    ncols[4].image(ndvi_class_img, caption=f"Classificação: {ndvi_stats['classe']}", use_container_width=True)
-    st.markdown(
-        f"<span class='ms-badge' style='background:#C62828'>Obra {cls['obra_pct']:.2f}%</span> "
-        f"<span class='ms-badge' style='background:{MS_GOLD}'>Colheita {cls['colheita_pct']:.2f}%</span> "
-        f"<span class='ms-badge' style='background:{MS_GREEN}'>Plantio/rebrota {cls['rebrota_pct']:.2f}%</span> "
-        f"<span class='ms-badge' style='background:#785AA0'>Indefinido {cls['indefinido_pct']:.2f}%</span>",
-        unsafe_allow_html=True)
+    with st.expander("🌱 Série NDVI e classificação da mudança", expanded=not REAL):
+        ncols = st.columns(5)
+        for i in range(4):
+            ncols[i].image(colorize_ndvi(ndvi_stack[i]),
+                           caption=f"NDVI cena {i + 1} — média {ndvi_stats['ndvi_medio'][i]:.2f}",
+                           use_container_width=True)
+        ncols[4].image(ndvi_class_img, caption=f"Classificação: {ndvi_stats['classe']}", use_container_width=True)
+        st.markdown(
+            f"<span class='ms-badge' style='background:#C62828'>Obra {cls['obra_pct']:.2f}%</span> "
+            f"<span class='ms-badge' style='background:{MS_GOLD}'>Colheita {cls['colheita_pct']:.2f}%</span> "
+            f"<span class='ms-badge' style='background:{MS_GREEN}'>Plantio/rebrota {cls['rebrota_pct']:.2f}%</span> "
+            f"<span class='ms-badge' style='background:#785AA0'>Indefinido {cls['indefinido_pct']:.2f}%</span>",
+            unsafe_allow_html=True)
 
 badge = PRIO_COLOR[site["prioridade"]]
+cob_txt = (f" • Cobertura nova ≈ {site['cobertura_ha'] * 10_000:,.0f} m²".replace(",", ".")
+           if REAL and site.get("cobertura_ha") else "")
 st.markdown(
     f"""<div class="ms-card">
     <span class="ms-badge" style="background:{badge}">{site['prioridade']}</span>
     &nbsp;<b>Score {site['score']:.1f}</b> &nbsp;•&nbsp; {site['tipo_indicio']}
-    &nbsp;•&nbsp; Área c/ indício ≈ {site['area_alterada_ha']:.2f} ha
-    &nbsp;•&nbsp; <b>{site['classe_ndvi']}</b><br><br>
+    &nbsp;•&nbsp; Área c/ indício ≈ {site['area_alterada_ha']:.2f} ha{cob_txt}
+    {'' if REAL else f"&nbsp;•&nbsp; <b>{site['classe_ndvi']}</b>"}<br><br>
     <b>Endereço rural:</b> {site['endereco']}<br>
     <b>Coordenadas (WGS84):</b> {site['lat']:.6f}, {site['lon']:.6f}<br>
     <b>Datas das cenas:</b> {' | '.join(datetime.fromisoformat(d).strftime('%d/%m/%Y') for d in dates)}<br>
@@ -481,17 +644,97 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-if mode.startswith("STAC"):
-    st.markdown("#### Catálogos STAC consultados")
-    t1, t2 = st.tabs(["Sentinel-2 L2A", "CBERS-4A WPM (INPE)"])
-    with t1:
-        st.caption(s2_note)
-        if s2_items:
-            st.dataframe(pd.DataFrame(s2_items), hide_index=True, use_container_width=True)
-    with t2:
-        (st.success if cb_items else st.warning)(cb_note)
-        if cb_items:
-            st.dataframe(pd.DataFrame(cb_items), hide_index=True, use_container_width=True)
+# --------------------------------------------------------------------------- #
+# Alta resolução (zoom máximo) — antes × depois
+# --------------------------------------------------------------------------- #
+hr_pdf = None
+hr_rows = []
+st.markdown("### 🔎 Alta resolução — antes × depois (zoom máximo disponível)")
+if not REAL:
+    st.caption("Disponível no modo **Varredura real** (os alvos da demonstração são sintéticos).")
+else:
+    versions = hr_versions(site["lat"], site["lon"])
+    if not versions:
+        st.warning("Nenhuma imagem de alta resolução disponível para este ponto.")
+    else:
+        opts = [fmt_version(v) for v in versions]
+        v_by = dict(zip(opts, versions))
+        b_def, a_def = pick_before_after(versions, target_dates[0], date.fromisoformat(dates[-1]))
+        h1, h2, h3 = st.columns([2, 2, 1])
+        sel_b = h1.selectbox("Imagem ANTES", opts, index=opts.index(fmt_version(b_def)))
+        sel_a = h2.selectbox("Imagem DEPOIS", opts, index=opts.index(fmt_version(a_def)))
+        raio_hr = h3.select_slider("Zoom: raio exibido (m)", [60, 80, 120, 160, 200, 250], value=120,
+                                   help="Menor raio = mais próximo do solo. A detecção é sempre feita "
+                                        "numa janela fixa de 250 m para não variar com o zoom.")
+        vb, va = v_by[sel_b], v_by[sel_a]
+        with st.spinner("Montando mosaicos de alta resolução e detectando alterações…"):
+            A, mpp, z = hr_mosaic(vb["num"], site["lat"], site["lon"], ANALYSIS_HALF_M)
+            B, _, _ = hr_mosaic(va["num"], site["lat"], site["lon"], ANALYSIS_HALF_M, z)
+            A_full, B_full = Image.fromarray(A), Image.fromarray(B)
+            det_full = detect_changes(A_full, B_full, mpp)
+        half_px = int(round(raio_hr / mpp))
+        A_img, _ = crop_detection(det_full, A_full, half_px)
+        B_img, det = crop_detection(det_full, det_full["aligned_after"], half_px)
+        scale = max(1, int(round(760 / max(A_img.width, 1))))
+        lab_b = f"ANTES • {fmt_version(vb).split(' • publ')[0]}"
+        lab_a = f"DEPOIS • {fmt_version(va).split(' • publ')[0]}"
+        img_b = label_image(A_img, lab_b, scale)
+        img_a = annotate(B_img, det, mpp, scale=scale)
+        g1, g2 = st.columns(2)
+        g1.image(img_b, caption=lab_b, use_container_width=True)
+        g2.image(img_a, caption=lab_a + " — alterações destacadas", use_container_width=True)
+        h_px, w_px = A.shape[:2]
+        visiveis = {it["n"] for it in det["items"]}
+        for it in det_full["items"]:
+            x0, y0, x1, y1 = it["bbox"]
+            cy, cx = (y0 + y1) / 2, (x0 + x1) / 2
+            it_lat = site["lat"] - (cy - h_px / 2) * mpp / 111_320.0
+            it_lon = site["lon"] + (cx - w_px / 2) * mpp / (111_320.0 * np.cos(np.radians(site["lat"])))
+            dist = float(np.hypot(cy - h_px / 2, cx - w_px / 2) * mpp)
+            hr_rows.append({"#": it["n"], "tipo": it["tipo"], "area_m2": it["area_m2"],
+                            "dist_m": round(dist), "no_zoom": it["n"] in visiveis,
+                            "lat": round(it_lat, 6), "lon": round(it_lon, 6)})
+        if hr_rows:
+            st.dataframe(pd.DataFrame(hr_rows), hide_index=True, use_container_width=True,
+                         column_config={"area_m2": st.column_config.NumberColumn("Área (m²)", format="%d"),
+                                        "dist_m": st.column_config.NumberColumn("Distância do alvo (m)"),
+                                        "no_zoom": st.column_config.CheckboxColumn("Visível no zoom"),
+                                        "tipo": "Alteração", "lat": "Latitude", "lon": "Longitude"})
+        else:
+            st.info("Nenhuma cobertura nova ou solo exposto novo acima da área mínima entre as duas imagens "
+                    f"(janela de análise de {ANALYSIS_HALF_M * 2:.0f} m).")
+        cap_a = va.get("captura") or va["publicada"]
+        aviso = ""
+        if cap_a < date.fromisoformat(dates[-1]):
+            aviso = (f" ⚠️ A captura submétrica mais recente ({cap_a.strftime('%d/%m/%Y')}) é anterior ao fim "
+                     "da janela do Sentinel-2: obras muito recentes podem ainda não aparecer em alta resolução.")
+        st.caption(f"Zoom {z} • {mpp:.2f} m/pixel servido (captura original {vb.get('resolucao_m') or '?'}–"
+                   f"{va.get('resolucao_m') or '?'} m) • alinhamento automático {det['shift_px']} px • "
+                   f"{ATTRIBUTION}.{aviso}")
+        with st.expander(f"🕓 Linha do tempo em alta resolução ({len(versions)} capturas)"):
+            tl = st.columns(4)
+            for j, v in enumerate(sorted(versions, key=lambda v: v["data_ref"])):
+                im, _, _ = hr_mosaic(v["num"], site["lat"], site["lon"], 120.0, z)
+                tl[j % 4].image(label_image(Image.fromarray(im), v["data_ref"].strftime("%d/%m/%Y"), 1),
+                                caption=fmt_version(v), use_container_width=True)
+        hr_pdf = {"antes": img_b, "depois": img_a, "rotulo_antes": lab_b, "rotulo_depois": lab_a,
+                  "itens": [{"tipo": r["tipo"], "area_m2": r["area_m2"], "lat": r["lat"], "lon": r["lon"]}
+                            for r in hr_rows], "fonte": ATTRIBUTION}
+
+if mode.startswith("STAC") or REAL:
+    with st.expander("📚 Catálogos STAC consultados (Sentinel-2 / CBERS-4A WPM 2 m)"):
+        t1, t2 = st.tabs(["Sentinel-2 L2A", "CBERS-4A WPM (INPE)"])
+        with t1:
+            if REAL:
+                st.caption("Cenas usadas na varredura: " + ", ".join(scan_res["scene_ids"]))
+            else:
+                st.caption(s2_note)
+                if s2_items:
+                    st.dataframe(pd.DataFrame(s2_items), hide_index=True, use_container_width=True)
+        with t2:
+            (st.success if cb_items else st.warning)(cb_note)
+            if cb_items:
+                st.dataframe(pd.DataFrame(cb_items), hide_index=True, use_container_width=True)
 
 # --------------------------------------------------------------------------- #
 # Exportações
@@ -501,29 +744,40 @@ st.subheader("Exportar")
 stamp = EMITIDO.strftime("%Y%m%d_%H%M")
 export_df = df.copy()
 for col in ["delta_pct", "obra_pct", "colheita_pct", "rebrota_pct", "classe_ndvi",
-            "score", "prioridade", "area_alterada_ha", "fonte"]:
-    export_df.loc[idx, col] = site[col]
+            "score", "prioridade", "area_alterada_ha", "fonte", "endereco", "municipio"]:
+    if col in site:
+        export_df.loc[idx, col] = site[col]
 for i, d in enumerate(dates):
     export_df.loc[idx, f"data_cena_{i + 1}"] = d
+site.setdefault("obra_pct", np.nan)
+site.setdefault("colheita_pct", np.nan)
+site.setdefault("rebrota_pct", np.nan)
+
+md = export_markdown(export_df, site, months)
+if hr_rows:
+    md += "\n\n## Alterações em alta resolução (alvo selecionado)\n\n| # | Alteração | Área (m²) | Lat | Lon |\n" \
+          "|---|---|---:|---|---|\n" + "\n".join(
+              f"| {r['#']} | {r['tipo']} | {r['area_m2']} | {r['lat']:.6f} | {r['lon']:.6f} |" for r in hr_rows)
+json_payload = {"emitido_em": EMITIDO.isoformat(timespec="seconds"), "janela_meses": months,
+                "modo": modo, "alvos": json.loads(export_df[EXPORT_COLS].to_json(orient="records", force_ascii=False))}
+if hr_rows:
+    json_payload["alta_resolucao_alvo_selecionado"] = {"id": site["id"], "alteracoes": hr_rows}
 
 e = st.columns(5)
-e[0].download_button("⬇️ Markdown (.md)", export_markdown(export_df, site, months),
-                     f"fiscaliza_rural_ms_{stamp}.md", "text/markdown", use_container_width=True)
+e[0].download_button("⬇️ Markdown (.md)", md, f"fiscaliza_rural_ms_{stamp}.md", "text/markdown",
+                     use_container_width=True)
 e[1].download_button("⬇️ CSV (.csv)", export_df[EXPORT_COLS].to_csv(index=False).encode("utf-8-sig"),
                      f"fiscaliza_rural_ms_{stamp}.csv", "text/csv", use_container_width=True)
-e[2].download_button(
-    "⬇️ JSON (.json)",
-    json.dumps({"emitido_em": EMITIDO.isoformat(timespec="seconds"), "janela_meses": months,
-                "alvos": json.loads(export_df[EXPORT_COLS].to_json(orient="records", force_ascii=False))},
-               ensure_ascii=False, indent=2).encode("utf-8"),
-    f"fiscaliza_rural_ms_{stamp}.json", "application/json", use_container_width=True)
+e[2].download_button("⬇️ JSON (.json)", json.dumps(json_payload, ensure_ascii=False, indent=2, default=str).encode("utf-8"),
+                     f"fiscaliza_rural_ms_{stamp}.json", "application/json", use_container_width=True)
 e[3].download_button("⬇️ Excel (.xlsx)", export_xlsx(export_df, months, EMITIDO), f"fiscaliza_rural_ms_{stamp}.xlsx",
                      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                      use_container_width=True)
 with tempfile.TemporaryDirectory() as tmp:
     pdf_path = build_pdf_report(site, dates, months, chips, delta_pct, Path(tmp) / "laudo.pdf",
                                 ndvi_stack=ndvi_stack if ndvi_on else None,
-                                ndvi_class_img=ndvi_class_img, ndvi_stats=ndvi_stats, issued_at=EMITIDO)
+                                ndvi_class_img=ndvi_class_img, ndvi_stats=ndvi_stats, issued_at=EMITIDO,
+                                hr=hr_pdf)
     pdf_bytes = Path(pdf_path).read_bytes()
 e[4].download_button("⬇️ Laudo PDF", pdf_bytes, f"laudo_{site['id']}_{stamp}.pdf", "application/pdf",
                      use_container_width=True)

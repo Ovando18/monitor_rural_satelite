@@ -52,7 +52,8 @@ def build_pdf_report(site_row: dict, dates: Sequence, months_window: int,
                      chips: Sequence, delta_pct: float, output_path: str | Path,
                      ndvi_stack: Sequence | None = None, ndvi_class_img=None,
                      ndvi_stats: dict | None = None,
-                     issued_at: datetime | None = None) -> str:
+                     issued_at: datetime | None = None,
+                     hr: dict | None = None) -> str:
     """Gera laudo A4 de triagem indiciária.
 
     site_row: dict com id, municipio, endereco, lat, lon, score, prioridade,
@@ -60,6 +61,9 @@ def build_pdf_report(site_row: dict, dates: Sequence, months_window: int,
     dates: 4 datas das cenas. chips: 4 recortes RGB (np.ndarray ou PIL).
     ndvi_stack / ndvi_class_img / ndvi_stats (opcionais): adicionam a página 2
     com a série NDVI e a separação colheita × obra.
+    hr (opcional): página de ALTA RESOLUÇÃO com antes/depois submétricos e as
+    alterações detectadas: {"antes": PIL, "depois": PIL (anotada), "rotulo_antes",
+    "rotulo_depois", "itens": [{tipo, area_m2, lat, lon}], "fonte"}.
     """
     output_path = str(output_path)
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -198,6 +202,8 @@ def build_pdf_report(site_row: dict, dates: Sequence, months_window: int,
 
     if ndvi_stack is not None:
         _ndvi_page(c, site_row, dates, ndvi_stack, ndvi_class_img, ndvi_stats or {})
+    if hr:
+        _highres_page(c, site_row, hr)
     c.save()
     return output_path
 
@@ -285,4 +291,59 @@ def _ndvi_page(c: canvas.Canvas, site_row: dict, dates, ndvi_stack, class_img, s
     c.setFillColor(MS_BLUE)
     c.rect(0, 0, W, 30, stroke=0, fill=1)
     _text(c, m, 12, "Fiscaliza Rural MS • Filtro NDVI colheita × obra", 7.5, False, colors.white)
+    c.showPage()
+
+
+def _highres_page(c: canvas.Canvas, site_row: dict, hr: dict):
+    W, H = A4
+    m = 36
+    c.setFillColor(MS_BG)
+    c.rect(0, 0, W, H, stroke=0, fill=1)
+    c.setFillColor(MS_BLUE)
+    c.rect(0, H - 56, W, 56, stroke=0, fill=1)
+    c.setFillColor(MS_GOLD)
+    c.rect(0, H - 61, W, 5, stroke=0, fill=1)
+    _text(c, m, H - 30, "5. ALTA RESOLUÇÃO — ANTES × DEPOIS", 13, True, colors.white)
+    _text(c, m, H - 46, f"Alvo {site_row.get('id', '-')} • Lat {float(site_row.get('lat', 0)):.6f} / "
+          f"Lon {float(site_row.get('lon', 0)):.6f}", 8.5, False, colors.white)
+
+    top = H - 76
+    cell = (W - 2 * m - 10) / 2
+    for i, (key, lab) in enumerate([("antes", "rotulo_antes"), ("depois", "rotulo_depois")]):
+        x = m + i * (cell + 10)
+        img = hr.get(key)
+        if img is not None:
+            c.drawImage(_img(img), x, top - cell, cell, cell)
+        c.setStrokeColor(MS_BLUE if i == 0 else colors.HexColor("#C62828"))
+        c.setLineWidth(1.5)
+        c.rect(x, top - cell, cell, cell, stroke=1, fill=0)
+        c.setLineWidth(1)
+        _text(c, x, top - cell - 12, str(hr.get(lab, "")), 8, True, width=cell)
+
+    y = top - cell - 40
+    c.setFillColor(colors.white)
+    c.setStrokeColor(MS_BLUE)
+    itens = hr.get("itens", [])[:14]
+    box_h = 40 + 13 * max(1, len(itens))
+    c.roundRect(m, y - box_h, W - 2 * m, box_h, 6, stroke=1, fill=1)
+    yy = _text(c, m + 10, y - 16, "Alterações detectadas na imagem de alta resolução", 10, True, MS_BLUE)
+    if not itens:
+        _text(c, m + 10, yy - 2, "Nenhuma cobertura nova ou solo exposto novo acima da área mínima.", 8.5)
+    for i, it in enumerate(itens, 1):
+        cor = colors.HexColor("#C62828") if "Cobertura" in it["tipo"] else colors.HexColor("#B26B00")
+        yy = _text(c, m + 10, yy - 1,
+                   f"{i}. {it['tipo']} — ~{it['area_m2']:,} m²".replace(",", ".") +
+                   f"  •  Lat {it['lat']:.6f} / Lon {it['lon']:.6f}", 8.5, i <= 3, cor)
+    _text(c, m, y - box_h - 14, f"Fonte: {hr.get('fonte', '')}. Vermelho = cobertura nova "
+          "(telhado/galpão); laranja = solo exposto/terraplenagem novos. Imagens alinhadas "
+          "automaticamente; áreas aproximadas.", 7.5, False, colors.HexColor("#444444"), width=W - 2 * m)
+
+    c.setFillColor(colors.HexColor("#FFF6DB"))
+    c.setStrokeColor(MS_GOLD)
+    c.roundRect(m, 46, W - 2 * m, 34, 6, stroke=1, fill=1)
+    _text(c, m + 10, 66, "Triagem indiciária: sujeita a confirmação por vistoria presencial e análise do "
+          "órgão competente.", 8, True, colors.HexColor("#4A3A00"))
+    c.setFillColor(MS_BLUE)
+    c.rect(0, 0, W, 30, stroke=0, fill=1)
+    _text(c, m, 12, "Fiscaliza Rural MS • Alta resolução: Esri World Imagery Wayback", 7.5, False, colors.white)
     c.showPage()
